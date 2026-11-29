@@ -1,0 +1,73 @@
+# A Grantstamp witness on GitHub Actions. It cosigns the registry's log, and only when the log extends the
+# one it cosigned before. If the registry ever showed a different history, this job fails in public
+# instead of cosigning.
+#
+# This file lives in https://github.com/grantstamp/grantstamp-witness. Fork that repository to run a
+# witness of your own. The steps are in its README and at https://grantstamp.io/docs/latest/join.html
+#
+# The key never leaves GitHub's secret store, and the registry never sees it. Do not also run a mirror
+# from the same account: a witness that is also a host could hide its own host's misbehaviour.
+#
+# The job runs when something starts it. It does not keep time by itself. Pick a timer:
+# https://grantstamp.io/docs/latest/join.html#pick-a-timer
+name: grantstamp-witness
+on:
+  workflow_dispatch:
+  # GitHub's own timer. It is free and needs no setup, but it skips runs, sometimes for hours.
+  # Use it as a backup beside another timer, not alone. To switch it on, remove the two "#" below.
+  # schedule:
+  #   - cron: "*/5 * * * *"
+permissions:
+  contents: write
+concurrency:
+  group: witness
+  cancel-in-progress: false
+env:
+  REGISTRY: https://registry.grantstamp.io
+  # The registry's log key. It is public. Compare it with the "log" line at https://registry.grantstamp.io/v1/log/policy
+  LOG_VKEY: registry.grantstamp.io/log+d091b07f+AUae29R35YVd9G7DrUwtVKZEm3xhUFeAlr27WROEdzHy
+jobs:
+  cosign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Is the key in place?
+        env:
+          KEY: ${{ secrets.GRANTSTAMP_WITNESS_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::This witness has no key yet. Add the secret GRANTSTAMP_WITNESS_KEY. See the README."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -q grantstamp
+      - name: Load the state (the last log head this witness cosigned)
+        run: |
+          if git fetch -q origin witness-state 2>/dev/null; then
+            git worktree add -q --detach .state FETCH_HEAD
+          else                                   # the first run: start a branch that holds only the state
+            git worktree add -q --orphan -b witness-state .state
+            echo '{}' > .state/state.json
+          fi
+      - name: Wake the registry (a free host sleeps when idle)
+        run: curl -fsS --retry 6 --retry-delay 10 --retry-all-errors --max-time 120 -o /dev/null "$REGISTRY/healthz" || true
+      # The order matters. A cosignature must not leave this job before the new state is saved,
+      # or a failed save would let the next run cosign a different history from the old state.
+      - name: Check and cosign (not handed in yet)
+        env:
+          GRANTSTAMP_WITNESS_KEY: ${{ secrets.GRANTSTAMP_WITNESS_KEY }}
+        run: grantstamp witness cosign "$REGISTRY" --state .state/state.json --log "$LOG_VKEY" --no-submit --save "$RUNNER_TEMP/cosigned.txt"
+      - name: Save the state when the log grew
+        run: |
+          cd .state
+          git config user.name "grantstamp-witness"
+          git config user.email "witness@users.noreply.github.com"
+          git add state.json
+          if ! git diff --cached --quiet; then
+            git commit -qm "witness: cosigned up to $(python3 -c 'import json; print(max(v["size"] for v in json.load(open("state.json")).values()))') entries"
+            git push -q origin HEAD:witness-state
+          fi
+      - name: Hand the cosignature to the registry
+        run: grantstamp witness submit "$REGISTRY" "$RUNNER_TEMP/cosigned.txt"
